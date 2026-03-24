@@ -10,7 +10,7 @@ import { search } from './search.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = resolve(__dirname, '..', 'public');
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 3600;
 
 /**
  * Kill any existing process using the target port.
@@ -173,6 +173,67 @@ async function handleRequest(req, res) {
       const results = search(query, limit);
       return sendJson(res, 200, {
         query,
+        total: results.length,
+        results,
+      });
+    }
+
+    // GET /search?query=...&sortBy=relevance — Quiz-compatible search endpoint
+    if (method === 'GET' && path === '/search') {
+      const query = url.searchParams.get('query') || '';
+      const sortBy = url.searchParams.get('sortBy') || 'relevance';
+      const limit = parseInt(url.searchParams.get('limit') || '50', 10);
+
+      if (!query.trim()) {
+        return sendJson(res, 400, { error: 'Missing required query parameter: query' });
+      }
+
+      // Use the quiz scoring formula: score = (frequency x 10) + 1000 - (depth x 5)
+      const { tokenize } = await import('./text-processor.js');
+      const { searchTerms } = await import('./db.js');
+      const queryTerms = tokenize(query);
+      if (queryTerms.length === 0) {
+        return sendJson(res, 200, { query, total: 0, results: [] });
+      }
+
+      const matches = searchTerms(queryTerms);
+      // Group by page and compute quiz-formula score
+      const pageScores = new Map();
+      for (const match of matches) {
+        const pageId = match.page_id;
+        const isExact = queryTerms.includes(match.term);
+        const quizScore = (match.frequency * 10) + (isExact ? 1000 : 0) - (match.depth * 5);
+
+        if (!pageScores.has(pageId)) {
+          pageScores.set(pageId, {
+            url: match.url,
+            origin_url: match.origin,
+            depth: match.depth,
+            title: match.title || '',
+            relevance_score: 0,
+            frequency: 0,
+            matched_terms: [],
+          });
+        }
+        const entry = pageScores.get(pageId);
+        entry.relevance_score += quizScore;
+        entry.frequency += match.frequency;
+        entry.matched_terms.push(match.term);
+      }
+
+      let results = [...pageScores.values()];
+      if (sortBy === 'relevance') {
+        results.sort((a, b) => b.relevance_score - a.relevance_score);
+      }
+      results = results.slice(0, limit).map(r => ({
+        ...r,
+        relevance_score: Math.round(r.relevance_score * 1000) / 1000,
+        frequency: Math.round(r.frequency * 1000000) / 1000000,
+      }));
+
+      return sendJson(res, 200, {
+        query,
+        sortBy,
         total: results.length,
         results,
       });
